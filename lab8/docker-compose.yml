@@ -1,0 +1,74 @@
+x-database-url: &database-url "postgres://miniserver:${POSTGRES_PASSWORD:?Run ./scripts/setup-local.sh first}@postgres:5432/miniserver?sslmode=disable"
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: miniserver
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/setup-local.sh first}
+      POSTGRES_DB: miniserver
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "miniserver", "-d", "miniserver"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: migrate/migrate:v4.20.1
+    environment:
+      DATABASE_URL: *database-url
+    entrypoint: ["/bin/sh", "-ec", 'exec migrate -path /migrations -database "$$DATABASE_URL" "$$@"', "--"]
+    command: ["up"]
+    volumes:
+      - ./migrations:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: *database-url
+      HTTP_ADDR: ":8080"
+      JWT_SECRET: ${JWT_SECRET:?Run ./scripts/setup-local.sh first}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    expose: ["8080"]
+    stop_grace_period: 12s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  nginx:
+    image: nginx:1.28-alpine
+    environment:
+      NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-localhost}
+      NGINX_HTTPS_AUTHORITY: ${NGINX_HTTPS_AUTHORITY:-localhost:8448}
+      NGINX_HSTS: ${NGINX_HSTS:-}
+      NGINX_ENVSUBST_FILTER: "^NGINX_(SERVER_NAME|HTTPS_AUTHORITY|HSTS)$"
+    ports:
+      - "${LISTEN_IP:-127.0.0.1}:${HTTP_PORT:-8088}:80"
+      - "${LISTEN_IP:-127.0.0.1}:${HTTPS_PORT:-8448}:443"
+    volumes:
+      - ./deploy/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/static:/srv/static:ro
+      - ${TLS_DIR:-./.local/tls}:/etc/nginx/tls:ro
+    depends_on:
+      - app
+
+  tests:
+    image: golang:1.26.5
+    profiles: [test]
+    working_dir: /src
+    environment:
+      TEST_DATABASE_URL: *database-url
+    volumes:
+      - .:/src:ro
+    command: ["go", "test", "-race", "-coverpkg=./...", "-coverprofile=/tmp/coverage.out", "-v", "./..."]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
